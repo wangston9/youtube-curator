@@ -1,0 +1,10 @@
+fastapi
+uvicorn
+yt-dlp
+youtube-transcript-api>=1.2.3
+openai
+httpx
+beautifulsoup4
+pydantic
+sqlite-utils
+python-dotenv
