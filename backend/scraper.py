@@ -1,26 +1,22 @@
 """
 YouTube channel discovery and transcript scraping module.
-Uses yt-dlp for metadata and youtube-transcript-api for transcripts.
+Uses yt-dlp for everything — metadata, subtitle checking, and transcript fetching.
 No official YouTube API key required.
 """
 
 import json
-import re
+import os
 import subprocess
-import unicodedata
+import tempfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from youtube_transcript_api import YouTubeTranscriptApi
 
 from database import upsert_channel, upsert_video, update_channel_avg_views, update_channel_transcript_quality
-
-ytt_api = YouTubeTranscriptApi()
 
 
 def is_japanese_text(text: str, threshold: float = 0.15) -> bool:
     """
     Check if text contains enough hiragana/katakana to be considered Japanese.
     Chinese text uses kanji but has no hiragana/katakana, so this distinguishes them.
-    threshold: minimum ratio of hiragana+katakana characters (0.15 = 15%)
     """
     if not text:
         return False
@@ -30,7 +26,6 @@ def is_japanese_text(text: str, threshold: float = 0.15) -> bool:
         if ch.isspace():
             continue
         total_chars += 1
-        # Hiragana: U+3040-U+309F, Katakana: U+30A0-U+30FF
         cp = ord(ch)
         if 0x3040 <= cp <= 0x309F or 0x30A0 <= cp <= 0x30FF:
             jp_chars += 1
@@ -58,24 +53,24 @@ CATEGORIES = [
     "Cars & Bikes",
 ]
 
-# Seed search queries per category to discover Japanese channels
+# Seed search queries per category — focused on Japanese-speaking content
 CATEGORY_SEARCH_QUERIES = {
-    "Travel": ["日本旅行 vlog", "旅行チャンネル", "観光地 紹介"],
-    "Cooking & Food": ["料理 レシピ", "日本料理 作り方", "クッキング チャンネル"],
-    "Variety & Entertainment": ["バラエティ", "おもしろ動画", "エンタメ チャンネル"],
-    "News & Current Events": ["ニュース 解説", "時事問題", "日本ニュース"],
-    "Education & How-to": ["勉強法", "解説チャンネル", "知識 教育"],
-    "Gaming": ["ゲーム実況", "ゲームチャンネル", "プレイ動画"],
-    "Technology & Reviews": ["テクノロジー レビュー", "ガジェット 紹介", "テック チャンネル"],
-    "Beauty & Fashion": ["メイク チュートリアル", "ファッション コーデ", "美容 チャンネル"],
-    "Sports & Fitness": ["筋トレ", "スポーツ チャンネル", "フィットネス"],
-    "Music": ["音楽チャンネル", "歌ってみた", "弾いてみた"],
-    "Comedy & Skit": ["コント", "お笑い チャンネル", "面白い動画"],
-    "Daily Life & Vlog": ["日常vlog", "暮らし チャンネル", "ルーティン"],
-    "Business & Finance": ["ビジネス 解説", "投資 チャンネル", "お金 勉強"],
-    "Anime & Manga": ["アニメ 考察", "漫画 レビュー", "アニメチャンネル"],
-    "Wristwatch": ["腕時計 レビュー", "時計 コレクション", "高級時計 紹介"],
-    "Cars & Bikes": ["車 レビュー", "バイク チャンネル", "カーライフ ドライブ"],
+    "Travel": ["旅行vlog 日本人", "一人旅 日本", "観光 おすすめ 紹介してみた"],
+    "Cooking & Food": ["料理 作ってみた", "レシピ 簡単 おすすめ", "料理vlog 日本"],
+    "Variety & Entertainment": ["バラエティ やってみた", "おもしろ 企画 チャンネル", "エンタメ 日本"],
+    "News & Current Events": ["ニュース 解説 日本語", "時事ネタ 解説", "最新ニュース まとめ"],
+    "Education & How-to": ["勉強法 おすすめ", "解説 わかりやすい", "教育 チャンネル 日本語"],
+    "Gaming": ["ゲーム実況 日本語", "実況プレイ おすすめ", "ゲーム やってみた"],
+    "Technology & Reviews": ["ガジェット レビュー おすすめ", "テック 紹介 日本語", "開封 レビュー"],
+    "Beauty & Fashion": ["メイク やり方 日本", "コスメ レビュー おすすめ", "ファッション コーデ 紹介"],
+    "Sports & Fitness": ["筋トレ やり方", "トレーニング ルーティン", "スポーツ 日本語 解説"],
+    "Music": ["歌ってみた", "弾いてみた ギター ピアノ", "音楽 チャンネル 日本"],
+    "Comedy & Skit": ["コント おもしろ", "お笑い ネタ", "面白い やってみた"],
+    "Daily Life & Vlog": ["日常vlog 日本人", "暮らし ルーティン 日本", "一日密着 vlog"],
+    "Business & Finance": ["ビジネス 解説 日本語", "投資 初心者 おすすめ", "お金 勉強 日本語"],
+    "Anime & Manga": ["アニメ 考察 日本語", "漫画 レビュー おすすめ", "アニメ 感想 まとめ"],
+    "Wristwatch": ["腕時計 レビュー おすすめ", "時計 コレクション 紹介", "高級時計 開封"],
+    "Cars & Bikes": ["車 レビュー 日本語", "バイク ツーリング vlog", "納車 レビュー"],
 }
 
 
@@ -107,70 +102,79 @@ def search_youtube_channels(query: str, max_results: int = 10) -> list[dict]:
         return []
 
 
-def has_japanese_transcript(video_id: str) -> dict | None:
+def _fetch_subs_with_ytdlp(video_id: str, auto: bool = True) -> str | None:
     """
-    Quick check: does this video have Japanese transcripts?
-    Returns metadata (type: manual/auto) without fetching full text.
+    Fetch Japanese subtitles using yt-dlp (same approach as tsudoku-jp).
+    Tries manual subs first, falls back to auto-generated.
+    Returns the subtitle text or None.
     """
-    try:
-        transcript_list = ytt_api.list(video_id)
-        for t in transcript_list:
-            if t.language_code == "ja" or t.language_code.startswith("ja"):
-                return {
-                    "type": "manual" if not t.is_generated else "auto",
-                    "language": t.language_code,
-                }
-        return None
-    except Exception:
-        return None
+    with tempfile.TemporaryDirectory() as tmpdir:
+        output_path = os.path.join(tmpdir, "subs")
+        subs_flag = "--write-auto-subs" if auto else "--write-subs"
+
+        try:
+            result = subprocess.run(
+                [
+                    "yt-dlp",
+                    "--skip-download",
+                    subs_flag,
+                    "--sub-format", "json3",
+                    "--sub-langs", "ja",
+                    "--remote-components", "ejs:github",
+                    "--impersonate", "chrome",
+                    "-o", output_path,
+                    f"https://www.youtube.com/watch?v={video_id}",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        except subprocess.TimeoutExpired:
+            return None
+
+        # Look for the subtitle file
+        sub_file = os.path.join(tmpdir, "subs.ja.json3")
+        if not os.path.exists(sub_file):
+            return None
+
+        try:
+            with open(sub_file, "r", encoding="utf-8") as f:
+                data = json.load(f)
+
+            # Parse json3 format — extract text from events
+            texts = []
+            for event in data.get("events", []):
+                segs = event.get("segs", [])
+                for seg in segs:
+                    text = seg.get("utf8", "").strip()
+                    if text and text != "\n":
+                        texts.append(text)
+
+            return " ".join(texts) if texts else None
+        except (json.JSONDecodeError, KeyError):
+            return None
 
 
 def fetch_transcript(video_id: str) -> dict | None:
     """
-    Fetch Japanese transcript for a video.
-    Returns dict with transcript text, type (manual/auto), and language.
+    Fetch Japanese transcript for a video using yt-dlp.
+    Tries manual subs first, falls back to auto-generated.
     """
-    try:
-        transcript_list = ytt_api.list(video_id)
+    # Try manual subtitles first
+    text = _fetch_subs_with_ytdlp(video_id, auto=False)
+    if text:
+        return {"text": text, "type": "manual", "language": "ja"}
 
-        # Try manual Japanese transcript first
-        try:
-            transcript = transcript_list.find_manually_created_transcript(["ja"])
-            snippets = transcript.fetch()
-            text = "\n".join(s.text for s in snippets)
-            return {
-                "text": text,
-                "type": "manual",
-                "language": "ja",
-            }
-        except Exception:
-            pass
+    # Fall back to auto-generated
+    text = _fetch_subs_with_ytdlp(video_id, auto=True)
+    if text:
+        return {"text": text, "type": "auto", "language": "ja"}
 
-        # Fall back to auto-generated Japanese
-        try:
-            transcript = transcript_list.find_generated_transcript(["ja"])
-            snippets = transcript.fetch()
-            text = "\n".join(s.text for s in snippets)
-            return {
-                "text": text,
-                "type": "auto",
-                "language": "ja",
-            }
-        except Exception:
-            pass
-
-        return None
-    except Exception as e:
-        print(f"Error fetching transcript for {video_id}: {e}")
-        return None
+    return None
 
 
 def _check_single_video(video_id: str, video_title: str) -> dict | None:
-    """Check one video for transcript availability and fetch text if available."""
-    availability = has_japanese_transcript(video_id)
-    if not availability:
-        return None
-
+    """Check one video for Japanese transcript and fetch text."""
     transcript = fetch_transcript(video_id)
     if not transcript:
         return None
@@ -191,9 +195,7 @@ def _check_single_video(video_id: str, video_title: str) -> dict | None:
 def check_channel_transcripts(video_ids: list[dict], sample_size: int = 3) -> dict:
     """
     Check videos for Japanese transcript availability and quality.
-    Uses parallel checks for speed. Only fetches full text for videos that have transcripts.
-
-    video_ids: list of {"id": ..., "title": ..., "view_count": ...}
+    Uses parallel checks for speed.
     """
     results = {
         "videos_checked": 0,
@@ -236,10 +238,36 @@ def check_channel_transcripts(video_ids: list[dict], sample_size: int = 3) -> di
     return results
 
 
+def _quick_has_ja_subs(video_id: str) -> bool:
+    """Quick check if a video has Japanese subtitles using yt-dlp --list-subs."""
+    try:
+        result = subprocess.run(
+            [
+                "yt-dlp",
+                "--list-subs",
+                "--no-download",
+                "--remote-components", "ejs:github",
+                f"https://www.youtube.com/watch?v={video_id}",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        output = result.stdout + result.stderr
+        # Look for "ja" in the subtitle listing
+        for line in output.split("\n"):
+            stripped = line.strip()
+            if stripped.startswith("ja ") or stripped.startswith("ja\t"):
+                return True
+        return False
+    except (subprocess.TimeoutExpired, FileNotFoundError):
+        return False
+
+
 def discover_channels_for_category(category: str, max_channels: int = 10) -> list[dict]:
     """
     Discover Japanese YouTube channels for a given category.
-    Uses search results directly — no extra yt-dlp call per channel.
+    Pre-checks each channel's video for Japanese subtitles before including it.
     """
     queries = CATEGORY_SEARCH_QUERIES.get(category, [])
     if not queries:
@@ -252,13 +280,24 @@ def discover_channels_for_category(category: str, max_channels: int = 10) -> lis
         if len(discovered) >= max_channels:
             break
 
-        search_results = search_youtube_channels(query, max_results=15)
+        search_results = search_youtube_channels(query, max_results=20)
         for entry in search_results:
+            if len(discovered) >= max_channels:
+                break
+
             channel_id = entry.get("channel_id")
             if not channel_id or channel_id in seen_channels:
                 continue
 
             seen_channels.add(channel_id)
+
+            # Quick pre-check: does this video have Japanese subtitles?
+            video_id = entry.get("id")
+            if video_id:
+                if not _quick_has_ja_subs(video_id):
+                    print(f"  Skipping {entry.get('channel', '?')} — no Japanese subtitles")
+                    continue
+
             channel_url = entry.get("channel_url", f"https://www.youtube.com/channel/{channel_id}")
 
             discovered.append({
@@ -270,20 +309,15 @@ def discover_channels_for_category(category: str, max_channels: int = 10) -> lis
                 "video_count": 0,
                 "category": category,
                 "thumbnail_url": "",
-                # Keep video info from search for transcript checking
                 "sample_videos": [{
-                    "id": entry.get("id"),
+                    "id": video_id,
                     "title": entry.get("title", ""),
                     "view_count": entry.get("view_count", 0),
                     "duration_seconds": entry.get("duration", 0),
                 }],
             })
+            print(f"  Found: {entry.get('channel', '?')} ({channel_id})")
 
-            if len(discovered) >= max_channels:
-                break
-
-    # Merge sample videos for channels that appeared multiple times in search
-    # (different queries may find different videos from same channel)
     return discovered
 
 
@@ -324,7 +358,6 @@ def _get_more_videos(channel_url: str, count: int = 3) -> list[dict]:
 def process_channel(channel_data: dict) -> dict:
     """
     Full pipeline for a single channel: save to DB, check transcripts, save videos.
-    Optimized: uses search metadata directly, only fetches more videos if needed.
     """
     upsert_channel(channel_data)
 
@@ -345,7 +378,6 @@ def process_channel(channel_data: dict) -> dict:
 
     # Save video data
     for t in transcript_results.get("transcripts", []):
-        # Find matching video metadata
         video_meta = next((v for v in sample_videos if v["id"] == t["video_id"]), {})
         video_data = {
             "id": t["video_id"],
