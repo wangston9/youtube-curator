@@ -11,6 +11,7 @@ type Channel = {
   description: string;
   subscriber_count: number;
   video_count: number;
+  avg_view_count: number;
   category: string | null;
   thumbnail_url: string;
   has_quality_transcripts: number;
@@ -46,6 +47,8 @@ const CATEGORIES = [
   "Daily Life & Vlog",
   "Business & Finance",
   "Anime & Manga",
+  "Wristwatch",
+  "Cars & Bikes",
 ];
 
 const JLPT_LEVELS = ["N5", "N4", "N3", "N2", "N1"];
@@ -126,8 +129,6 @@ export default function Home() {
 
   useEffect(() => {
     checkBackend();
-    const interval = setInterval(checkBackend, 10000);
-    return () => clearInterval(interval);
   }, [checkBackend]);
 
   useEffect(() => {
@@ -202,6 +203,20 @@ export default function Home() {
       }, 5000);
     } catch {
       setDiscoverStatus("Failed to start classification.");
+    }
+  };
+
+  const handleReset = async () => {
+    if (!confirm("Clear all discovered channels and videos? This cannot be undone.")) return;
+    try {
+      await fetch(`${API_BASE}/api/reset`, { method: "POST" });
+      setChannels([]);
+      setStats(null);
+      setDiscoverStatus(null);
+      fetchChannels();
+      fetchStats();
+    } catch {
+      setDiscoverStatus("Failed to reset.");
     }
   };
 
@@ -293,13 +308,20 @@ export default function Home() {
                 {discoverStatus}
               </div>
             )}
-            <div className="mb-4">
+            <div className="mb-4 flex gap-3">
               <button
                 onClick={handleClassifyAll}
                 disabled={!backendOnline}
                 className="rounded-lg bg-accent px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-accent-hover disabled:opacity-50"
               >
                 Classify All (JLPT)
+              </button>
+              <button
+                onClick={handleReset}
+                disabled={!backendOnline}
+                className="rounded-lg border border-red-500/50 bg-red-500/10 px-4 py-2 text-sm font-medium text-red-400 transition-colors hover:bg-red-500/20 disabled:opacity-50"
+              >
+                Reset All Data
               </button>
             </div>
             <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
@@ -367,9 +389,10 @@ export default function Home() {
                 onChange={(e) => setSortBy(e.target.value)}
                 className="rounded-lg border border-border-custom bg-bg-card px-3 py-2 text-sm text-text-primary"
               >
-                <option value="subscriber_count">Most Popular</option>
+                <option value="subscriber_count">Most Subscribers</option>
+                <option value="avg_view_count">Most Viewed (avg)</option>
                 <option value="transcript_quality_score">Best Transcripts</option>
-                <option value="name">Name</option>
+                <option value="name">Name (A-Z)</option>
               </select>
             </div>
 
@@ -447,6 +470,10 @@ function ChannelCard({ channel }: { channel: Channel }) {
           <div className="text-center">
             <p className="font-medium">{formatCount(channel.subscriber_count)}</p>
             <p className="text-[10px] text-text-secondary">subs</p>
+          </div>
+          <div className="text-center">
+            <p className="font-medium">{formatCount(channel.avg_view_count)}</p>
+            <p className="text-[10px] text-text-secondary">avg views</p>
           </div>
           <div className="text-center">
             <p className="font-medium">

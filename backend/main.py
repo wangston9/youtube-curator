@@ -4,12 +4,21 @@ Provides endpoints for channel discovery, transcript analysis, and JLPT classifi
 """
 
 import os
+import logging
 from contextlib import asynccontextmanager
 from dotenv import load_dotenv
 
 from fastapi import FastAPI, HTTPException, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
+
+
+class _HealthFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        return "/api/health" not in record.getMessage()
+
+
+logging.getLogger("uvicorn.access").addFilter(_HealthFilter())
 
 from database import (
     init_db, get_channels, get_all_channels, get_channel_videos,
@@ -70,6 +79,18 @@ def health():
 def list_categories():
     """List all available categories."""
     return {"categories": CATEGORIES}
+
+
+@app.post("/api/reset")
+def reset_data():
+    """Clear all channels, videos, and task status."""
+    conn = get_connection()
+    conn.execute("DELETE FROM videos")
+    conn.execute("DELETE FROM channels")
+    conn.commit()
+    conn.close()
+    _task_status.clear()
+    return {"status": "ok", "message": "All data cleared"}
 
 
 @app.get("/api/channels")

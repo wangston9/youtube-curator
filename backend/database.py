@@ -24,6 +24,7 @@ def init_db():
             description TEXT,
             subscriber_count INTEGER,
             video_count INTEGER,
+            avg_view_count INTEGER DEFAULT 0,
             category TEXT,
             thumbnail_url TEXT,
             has_quality_transcripts INTEGER DEFAULT 0,
@@ -55,6 +56,11 @@ def init_db():
         CREATE INDEX IF NOT EXISTS idx_channels_category ON channels(category);
         CREATE INDEX IF NOT EXISTS idx_channels_jlpt ON channels(jlpt_level);
     """)
+    # Migration: add avg_view_count if missing (for existing DBs)
+    try:
+        conn.execute("SELECT avg_view_count FROM channels LIMIT 1")
+    except sqlite3.OperationalError:
+        conn.execute("ALTER TABLE channels ADD COLUMN avg_view_count INTEGER DEFAULT 0")
     conn.commit()
     conn.close()
 
@@ -138,6 +144,28 @@ def update_channel_analysis(channel_id: str, jlpt_level: str, jlpt_details: dict
     conn.close()
 
 
+def update_channel_transcript_quality(channel_id: str, quality_score: float, has_quality: bool):
+    conn = get_connection()
+    conn.execute(
+        "UPDATE channels SET transcript_quality_score = ?, has_quality_transcripts = ? WHERE id = ?",
+        (quality_score, int(has_quality), channel_id)
+    )
+    conn.commit()
+    conn.close()
+
+
+def update_channel_avg_views(channel_id: str):
+    conn = get_connection()
+    row = conn.execute(
+        "SELECT AVG(view_count) as avg_views FROM videos WHERE channel_id = ? AND view_count > 0",
+        (channel_id,)
+    ).fetchone()
+    avg = int(row["avg_views"]) if row["avg_views"] else 0
+    conn.execute("UPDATE channels SET avg_view_count = ? WHERE id = ?", (avg, channel_id))
+    conn.commit()
+    conn.close()
+
+
 def get_channels(category: str = None, jlpt_level: str = None, sort_by: str = "subscriber_count"):
     conn = get_connection()
     query = "SELECT * FROM channels WHERE has_quality_transcripts = 1"
@@ -149,10 +177,11 @@ def get_channels(category: str = None, jlpt_level: str = None, sort_by: str = "s
         query += " AND jlpt_level = ?"
         params.append(jlpt_level)
 
-    valid_sorts = {"subscriber_count", "transcript_quality_score", "name", "video_count"}
+    valid_sorts = {"subscriber_count", "transcript_quality_score", "name", "video_count", "avg_view_count"}
     if sort_by not in valid_sorts:
         sort_by = "subscriber_count"
-    query += f" ORDER BY {sort_by} DESC"
+    order_dir = "ASC" if sort_by == "name" else "DESC"
+    query += f" ORDER BY {sort_by} {order_dir}"
 
     rows = conn.execute(query, params).fetchall()
     conn.close()
